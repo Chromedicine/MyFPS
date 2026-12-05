@@ -1,0 +1,6 @@
+#include "MyFPS.h"
+#include "Modules/ModuleManager.h"
+
+IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, MyFPS, "MyFPS");
+
+DEFINE_LOG_CATEGORY(LogMyFPS)
