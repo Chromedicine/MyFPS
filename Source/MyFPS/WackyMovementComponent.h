@@ -9,7 +9,8 @@ class UInputAction;
 class UInputMappingContext;
 
 /**
- * Add to any Character to give it sprint (hold Left Shift) and crouch (toggle with C or Left Ctrl).
+ * Add to any Character to give it sprint (hold Left Shift), crouch (toggle with C or Left Ctrl)
+ * and wall bounce (press Space while sprinting or jumping into a wall).
  * Sets up its own input, so no input assets are needed. Works in multiplayer.
  */
 UCLASS(ClassGroup = (MyFPS), meta = (BlueprintSpawnableComponent))
@@ -35,6 +36,30 @@ public:
 	/** How quickly the view slides down/up when crouching. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Crouch", meta = (ClampMin = "1.0"))
 	float CrouchViewInterpSpeed = 12.0f;
+
+	/** How far past the capsule a wall can be and still be bounced off. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wall Bounce", meta = (ClampMin = "0.0"))
+	float WallBounceReach = 100.0f;
+
+	/** Sideways launch speed of a wall bounce. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wall Bounce", meta = (ClampMin = "0.0"))
+	float WallBounceSpeed = 1100.0f;
+
+	/** Upward launch speed of a wall bounce. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wall Bounce", meta = (ClampMin = "0.0"))
+	float WallBounceUpSpeed = 450.0f;
+
+	/** How many bounces you can chain before touching the ground again. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wall Bounce", meta = (ClampMin = "1"))
+	int32 MaxAirBounces = 3;
+
+	/** Seconds between bounces. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wall Bounce", meta = (ClampMin = "0.0"))
+	float WallBounceCooldown = 0.25f;
+
+	/** Bounce off a nearby wall if possible (sprinting or in the air). Returns true if it bounced. */
+	UFUNCTION(BlueprintCallable, Category = "Wall Bounce")
+	bool TryWallBounce();
 
 	UFUNCTION(BlueprintPure, Category = "Sprint")
 	bool IsSprinting() const { return bIsSprinting; }
@@ -62,6 +87,20 @@ private:
 	UFUNCTION(Server, Reliable)
 	void ServerSetSprinting(bool bNewSprinting);
 
+	UFUNCTION(Server, Reliable)
+	void ServerWallBounce(FVector_NetQuantize10 LaunchVelocity);
+
+	void OnJumpPressed();
+
+	/** Finds a wall within reach; fills the wall's normal. */
+	bool FindBounceWall(FVector& OutWallNormal) const;
+
+	/** Works out the launch velocity for a bounce off a wall with this normal. */
+	FVector ComputeBounceVelocity(const FVector& WallNormal) const;
+
+	int32 AirBouncesUsed = 0;
+	float LastBounceTime = -1000.0f;
+
 	UFUNCTION()
 	void OnRep_IsSprinting();
 
@@ -87,6 +126,9 @@ private:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UInputAction> CrouchAction;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UInputAction> BounceAction;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UInputMappingContext> MappingContext;

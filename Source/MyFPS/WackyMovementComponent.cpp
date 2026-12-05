@@ -94,6 +94,153 @@ void UWackyMovementComponent::TickComponent(float DeltaTime, ELevelTick TickType
 	}
 
 	UpdateCrouchView(DeltaTime);
+
+	// Touching the ground refills the air bounces.
+	if (AirBouncesUsed > 0 && Character && Character->GetCharacterMovement() && Character->GetCharacterMovement()->IsMovingOnGround())
+	{
+		AirBouncesUsed = 0;
+	}
+}
+
+void UWackyMovementComponent::OnJumpPressed()
+{
+	TryWallBounce();
+}
+
+bool UWackyMovementComponent::FindBounceWall(FVector& OutWallNormal) const
+{
+	ACharacter* Character = GetCharacter();
+	UWorld* World = GetWorld();
+	if (!Character || !World)
+	{
+		return false;
+	}
+
+	const float Radius = Character->GetSimpleCollisionRadius();
+	const FVector Start = Character->GetActorLocation();
+
+	// Look where we're moving first, then where we're facing, then to each side.
+	FVector MoveDir = Character->GetVelocity().GetSafeNormal2D();
+	const FVector Forward = Character->GetActorForwardVector().GetSafeNormal2D();
+	const FVector Right = Character->GetActorRightVector().GetSafeNormal2D();
+	const FVector Directions[] = {
+		MoveDir, Forward, Right, -Right,
+		(Forward + Right).GetSafeNormal(), (Forward - Right).GetSafeNormal() };
+	const FCollisionShape Probe = FCollisionShape::MakeSphere(20.0f);
+
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(WallBounce), false, Character);
+	TArray<AActor*> Attached;
+	Character->GetAttachedActors(Attached, true, true);
+	Params.AddIgnoredActors(Attached);
+
+	for (const FVector& Dir : Directions)
+	{
+		if (Dir.IsNearlyZero())
+		{
+			continue;
+		}
+
+		FHitResult Hit;
+		const FVector End = Start + Dir * (Radius + WallBounceReach);
+		if (World->SweepSingleByChannel(Hit, Start, End, FQuat::Identity, ECC_Visibility, Probe, Params))
+		{
+			// Only steep surfaces count as walls, and not other characters.
+			if (FMath::Abs(Hit.ImpactNormal.Z) < 0.3f && !Cast<APawn>(Hit.GetActor()))
+			{
+				OutWallNormal = Hit.ImpactNormal.GetSafeNormal2D();
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+FVector UWackyMovementComponent::ComputeBounceVelocity(const FVector& WallNormal) const
+{
+	ACharacter* Character = GetCharacter();
+
+	// Head where we were going, mirrored off the wall, with an extra push away from it.
+	FVector Incoming = Character->GetVelocity().GetSafeNormal2D();
+	if (Incoming.IsNearlyZero())
+	{
+		Incoming = Character->GetActorForwardVector().GetSafeNormal2D();
+	}
+
+	FVector Out = Incoming - 2.0f * FVector::DotProduct(Incoming, WallNormal) * WallNormal; // reflection
+	Out = (Out + WallNormal * 0.6f).GetSafeNormal2D();
+	if (Out.IsNearlyZero())
+	{
+		Out = WallNormal;
+	}
+
+	const float Speed = FMath::Max(WallBounceSpeed, Character->GetVelocity().Size2D());
+	return Out * Speed + FVector(0.0f, 0.0f, WallBounceUpSpeed);
+}
+
+bool UWackyMovementComponent::TryWallBounce()
+{
+	ACharacter* Character = GetCharacter();
+	UCharacterMovementComponent* Move = Character ? Character->GetCharacterMovement() : nullptr;
+	UWorld* World = GetWorld();
+	if (!Move || !World)
+	{
+		return false;
+	}
+
+	// Gears-style: you bounce off walls you slam into while sprinting, or while in the air.
+	const bool bInAir = Move->IsFalling();
+	UE_LOG(LogMyFPS, Verbose, TEXT("WackyMovement: bounce pressed (air %d, sprint %d, air bounces %d)"),
+		bInAir ? 1 : 0, bIsSprinting ? 1 : 0, AirBouncesUsed);
+	if (!bInAir && !bIsSprinting)
+	{
+		return false;
+	}
+	if (World->GetTimeSeconds() - LastBounceTime < WallBounceCooldown)
+	{
+		return false;
+	}
+	if (bInAir && AirBouncesUsed >= MaxAirBounces)
+	{
+		return false;
+	}
+
+	FVector WallNormal;
+	if (!FindBounceWall(WallNormal))
+	{
+		UE_LOG(LogMyFPS, Verbose, TEXT("WackyMovement: no wall within reach"));
+		return false;
+	}
+
+	const FVector LaunchVelocity = ComputeBounceVelocity(WallNormal);
+	UE_LOG(LogMyFPS, Log, TEXT("WackyMovement: wall bounce, launch %s"), *LaunchVelocity.ToCompactString());
+	LastBounceTime = World->GetTimeSeconds();
+	++AirBouncesUsed;
+
+	if (Character->bIsCrouched)
+	{
+		Character->UnCrouch();
+	}
+
+	// Launch right away here for snappy feel; the server does the same so everyone agrees.
+	Character->LaunchCharacter(LaunchVelocity, true, true);
+	if (GetOwnerRole() < ROLE_Authority)
+	{
+		ServerWallBounce(LaunchVelocity);
+	}
+	return true;
+}
+
+void UWackyMovementComponent::ServerWallBounce_Implementation(FVector_NetQuantize10 LaunchVelocity)
+{
+	ACharacter* Character = GetCharacter();
+	if (!Character)
+	{
+		return;
+	}
+
+	// Don't trust absurd speeds from a client.
+	const float MaxSpeed = FMath::Max(WallBounceSpeed, Character->GetCharacterMovement()->MaxWalkSpeed) * 1.5f + WallBounceUpSpeed;
+	Character->LaunchCharacter(LaunchVelocity.GetClampedToMaxSize(MaxSpeed), true, true);
 }
 
 bool UWackyMovementComponent::TrySetupInput()
@@ -132,11 +279,20 @@ bool UWackyMovementComponent::TrySetupInput()
 	MappingContext->MapKey(CrouchAction, EKeys::LeftControl);
 	MappingContext->MapKey(CrouchAction, EKeys::Gamepad_FaceButton_Right);
 
-	Subsystem->AddMappingContext(MappingContext, 1);
+	// Same button as jump: next to a wall it becomes a bounce, otherwise the normal jump happens.
+	BounceAction = NewObject<UInputAction>(this, TEXT("IA_WallBounce_Runtime"));
+	BounceAction->ValueType = EInputActionValueType::Boolean;
+	BounceAction->bConsumeInput = false; // let the regular jump still see Space
+	MappingContext->MapKey(BounceAction, EKeys::SpaceBar);
+	MappingContext->MapKey(BounceAction, EKeys::Gamepad_FaceButton_Bottom);
+
+	// High priority so the template's mappings can't swallow our keys first.
+	Subsystem->AddMappingContext(MappingContext, 100);
 
 	EIC->BindAction(SprintAction, ETriggerEvent::Started, this, &UWackyMovementComponent::OnSprintPressed);
 	EIC->BindAction(SprintAction, ETriggerEvent::Completed, this, &UWackyMovementComponent::OnSprintReleased);
 	EIC->BindAction(CrouchAction, ETriggerEvent::Started, this, &UWackyMovementComponent::ToggleCrouch);
+	EIC->BindAction(BounceAction, ETriggerEvent::Started, this, &UWackyMovementComponent::OnJumpPressed);
 
 	UE_LOG(LogMyFPS, Log, TEXT("WackyMovement: input bound for %s"), *Character->GetName());
 	return true;
@@ -165,7 +321,7 @@ void UWackyMovementComponent::ToggleCrouch()
 		return;
 	}
 
-	UE_LOG(LogMyFPS, Log, TEXT("WackyMovement: crouch pressed (was crouched: %d, can crouch: %d)"),
+	UE_LOG(LogMyFPS, Verbose, TEXT("WackyMovement: crouch pressed (was crouched: %d, can crouch: %d)"),
 		Character->bIsCrouched ? 1 : 0, Character->CanCrouch() ? 1 : 0);
 
 	if (Character->bIsCrouched)
@@ -216,5 +372,5 @@ void UWackyMovementComponent::ApplySpeed()
 	}
 
 	Move->MaxWalkSpeed = bIsSprinting ? BaseWalkSpeed * SprintSpeedMultiplier : BaseWalkSpeed;
-	UE_LOG(LogMyFPS, Log, TEXT("WackyMovement: sprint %d, speed %.0f"), bIsSprinting ? 1 : 0, Move->MaxWalkSpeed);
+	UE_LOG(LogMyFPS, Verbose, TEXT("WackyMovement: sprint %d, speed %.0f"), bIsSprinting ? 1 : 0, Move->MaxWalkSpeed);
 }
