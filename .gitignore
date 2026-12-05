@@ -1,0 +1,37 @@
+# Unreal Engine generated folders (rebuilt automatically, never commit)
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+Build/
+.vs/
+.vscode/
+.idea/
+
+# Plugin build output
+Plugins/**/Binaries/
+Plugins/**/Intermediate/
+
+# IDE / generated project files
+*.sln
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+
+# Compiled files
+*.pdb
+*.obj
+*.dll
+*.exe
+*.lib
+
+# OS clutter
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Blender backup files
+*.blend1
+*.blend2
